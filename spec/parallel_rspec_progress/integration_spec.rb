@@ -205,6 +205,55 @@ RSpec.describe "parallel_rspec_progress end to end" do
     FileUtils.remove_entry(home) if home && File.directory?(home)
   end
 
+  it "learns the suite total while an example is still running" do
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "spec"))
+      File.write(
+        File.join(dir, "spec", "slow_spec.rb"),
+        "RSpec.describe('slow') { it('waits') { sleep 0.8; expect(1).to eq(1) } }\n"
+      )
+      home = Dir.mktmpdir("progress-home-")
+      env = ENV.to_h.merge("HOME" => home)
+      env["NO_COLOR"] = nil
+      output = +""
+      saw_total = false
+      pid = nil
+      PTY.open do |master, slave|
+        pid = Process.spawn(
+          env,
+          Gem.ruby, progress_exe, "spec", "-n", "1",
+          chdir: dir, in: slave, out: slave, err: slave, pgroup: true
+        )
+        slave.close
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 8
+        begin
+          while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+            next unless master.wait_readable(0.1)
+
+            output << master.readpartial(4096)
+            text = plain(output)
+            if text.match?(%r{\(\d+/[1-9]\d*\)}) && !text.include?("Finished in")
+              saw_total = true
+              break
+            end
+          end
+        rescue EOFError, Errno::EIO
+          nil
+        ensure
+          begin
+            Process.kill("TERM", -pid) if pid
+          rescue Errno::ESRCH, Errno::EPERM
+            nil
+          end
+          Process.wait2(pid) if pid
+        end
+      end
+      expect(saw_total).to eq(true), plain(output)
+    ensure
+      FileUtils.remove_entry(home) if home && File.directory?(home)
+    end
+  end
+
   it "exits 0 for a passing suite and shells-escapes a failing path" do
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "spec", "odd name"))
@@ -217,6 +266,11 @@ RSpec.describe "parallel_rspec_progress end to end" do
       expect(pass_code).to eq(0)
       expect(plain(pass_out)).to include("1 example, 0 failures")
       expect(plain(pass_out)).not_to include("Run options:")
+
+      dash_out, dash_code = run_progress(["-n", "1", "--", "spec/ok_spec.rb"], chdir: dir, pty: false)
+      expect(dash_code).to eq(0)
+      expect(plain(dash_out)).to include("1 example, 0 failures")
+      expect(plain(dash_out)).not_to include("No such file")
 
       File.write(
         File.join(dir, "spec", "odd name", "fail_spec.rb"),

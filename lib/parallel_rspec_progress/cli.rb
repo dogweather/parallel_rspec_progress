@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require "pty"
 require "shellwords"
 require "tmpdir"
 require_relative "env"
@@ -119,9 +120,9 @@ module ParallelRspecProgress
     end
 
     # `-o` is one string that parallel_tests shell-splits into rspec arguments.
-    # A single trailing `--` would make those arguments look like spec files,
-    # because parallel_tests treats everything after the last `--` as files.
-    # Two `--` markers mean `-- <rspec args> -- <files>`; tokens go after the first.
+    # Everything after the last `--` is a spec file, so a single `-- spec`
+    # must keep `-o` in front of that delimiter. Two `--` markers mean
+    # `-- <rspec args> -- <files>`; those tokens go after the first.
     def inject_formatter!(args)
       tokens = ["-r", hook_path, "--format", FORMATTER]
       tokens += ["--color", "--tty"] if pass_tty_color?(args)
@@ -146,7 +147,12 @@ module ParallelRspecProgress
         return
       end
 
-      args.push("-o", Shellwords.join(tokens))
+      injected = ["-o", Shellwords.join(tokens)]
+      if (dash = args.index("--"))
+        args.insert(dash, *injected)
+      else
+        args.concat(injected)
+      end
     end
 
     def pass_tty_color?(args)
@@ -181,17 +187,14 @@ module ParallelRspecProgress
     def run_parallel(dir, args, reporter)
       parent = ParentOutput.new
       raw = +""
-      IO.popen(child_env(dir), [Gem.ruby, "-e", RUNNER, "--", *args], err: %i[child out]) do |io|
-        while (chunk = io.read(8192))
-          raw << chunk
-          publish_leak(reporter, parent.consume(chunk))
-          next unless parent.process_count && !@expected
+      status = read_runner(dir, args) do |chunk|
+        raw << chunk
+        publish_leak(reporter, parent.consume(chunk))
+        next unless parent.process_count && !@expected
 
-          reporter.expect_processes(parent.process_count)
-          @expected = true
-        end
+        reporter.expect_processes(parent.process_count)
+        @expected = true
       end
-      status = $?
       publish_leak(reporter, parent.finish)
       if parent.process_count && !@expected
         reporter.expect_processes(parent.process_count)
@@ -205,6 +208,40 @@ module ParallelRspecProgress
         @output.print(raw) unless @shown
       end
       status_code(status)
+    end
+
+    # A pipe makes parallel_tests fully buffer its banner until exit, so the
+    # live total never appears. A pty flushes that line as soon as it is printed.
+    def read_runner(dir, args, &)
+      command = [Gem.ruby, "-e", RUNNER, "--", *args]
+      read_runner_on_pty(dir, command, &)
+    rescue NotImplementedError
+      read_runner_on_pipe(dir, command, &)
+    end
+
+    def read_runner_on_pty(dir, command)
+      status = nil
+      PTY.open do |master, slave|
+        pid = Process.spawn(child_env(dir), *command, in: slave, out: slave, err: slave)
+        slave.close
+        begin
+          loop { yield master.readpartial(8192) }
+        rescue EOFError, Errno::EIO
+          nil
+        ensure
+          _, status = Process.wait2(pid)
+        end
+      end
+      status
+    end
+
+    def read_runner_on_pipe(dir, command)
+      IO.popen(child_env(dir), command, err: %i[child out]) do |io|
+        loop { yield io.readpartial(8192) }
+      rescue EOFError
+        nil
+      end
+      $?
     end
 
     def publish_leak(reporter, leaked)

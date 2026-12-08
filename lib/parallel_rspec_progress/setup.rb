@@ -48,6 +48,10 @@ module ParallelRspecProgress
         claim_lock
       end
 
+      # A spec that forks inherits this at_exit hook. The child must not run
+      # coordinator shutdown: it would wait for the parent, which is waiting
+      # for the child.
+      @owner_pid = Process.pid
       at_exit { on_exit }
     end
 
@@ -101,8 +105,10 @@ module ParallelRspecProgress
 
     def write_pid
       path = File.join(@dir, "pid-#{@slot}.txt")
-      File.write(path, Process.pid.to_s)
-      File.chmod(0o600, path)
+      temporary = "#{path}.#{Process.pid}.tmp"
+      File.write(temporary, "#{Process.pid}\n")
+      File.chmod(0o600, temporary)
+      File.rename(temporary, path)
     end
 
     def open_lock
@@ -156,6 +162,8 @@ module ParallelRspecProgress
     end
 
     def on_exit
+      return unless @owner_pid == Process.pid
+
       status = exit_status
       begin
         Log.append(@log_path, "type" => "exit", "status" => status, "slot" => @slot)

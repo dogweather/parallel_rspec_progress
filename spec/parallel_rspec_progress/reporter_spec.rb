@@ -40,6 +40,51 @@ RSpec.describe ParallelRspecProgress::Reporter do
     end
   end
 
+  it "keeps reading when a pid file is still empty" do
+    with_reporter do |reporter, dir, output|
+      pid_path = File.join(dir, "pid-0.txt")
+      File.write(pid_path, "")
+      sleep 0.08
+      pid = Process.spawn("true")
+      Process.wait(pid)
+      File.write(pid_path, pid.to_s)
+      File.write(File.join(dir, "capture-0.log"), "syntax error, unexpected end-of-input\n")
+      File.write(
+        File.join(dir, "events-0.jsonl"),
+        "#{JSON.generate('type' => 'hello', 'pid' => pid, 'slot' => 0)}\n"
+      )
+
+      reporter.finish
+
+      text = output.string
+      expect(text).to include("syntax error")
+      expect(text).not_to include("progress log reader failed")
+    end
+  end
+
+  it "reports a crash from a later batch that reuses the slot" do
+    with_reporter do |reporter, dir, output|
+      dead = Process.spawn("true")
+      Process.wait(dead)
+      events = [
+        { "type" => "hello", "pid" => Process.pid, "slot" => 0 },
+        { "type" => "start", "count" => 1, "load_time" => 0.01 },
+        { "type" => "passed" },
+        { "type" => "close" },
+        { "type" => "exit", "status" => 0 },
+        { "type" => "hello", "pid" => dead, "slot" => 0 }
+      ]
+      File.write(File.join(dir, "pid-0.txt"), dead.to_s)
+      File.write(File.join(dir, "capture-0.log"), "second batch exploded\n")
+      body = events.map { |event| JSON.generate(event) }.join("\n")
+      File.write(File.join(dir, "events-0.jsonl"), "#{body}\n")
+
+      reporter.finish
+
+      expect(output.string).to include("second batch exploded")
+    end
+  end
+
   it "does not replay captured puts after a normal close" do
     with_reporter do |reporter, dir, output|
       events = [

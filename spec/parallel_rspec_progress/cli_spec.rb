@@ -52,6 +52,18 @@ RSpec.describe ParallelRspecProgress::CLI do
     )
   end
 
+  it "puts -o in front of a single -- so the files stay files" do
+    result = plan(["-n", "2", "--", "spec"])
+    dash = result[:args].index("--")
+    flag = result[:args].index("-o")
+
+    expect(flag).to be < dash
+    expect(result[:args][(dash + 1)..]).to eq(["spec"])
+    expect(Shellwords.shellsplit(result[:args][flag + 1])).to include(
+      "-r", hook, "--format", "ParallelRspecProgress::EventFormatter"
+    )
+  end
+
   it "drops --quiet unless --verbose is also present" do
     expect(plan(["spec", "--quiet"])[:args]).not_to include("--quiet")
 

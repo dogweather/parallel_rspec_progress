@@ -203,14 +203,35 @@ module ParallelRspecProgress
         when /\Apid-(\d+)\.txt\z/
           slot = Integer(::Regexp.last_match(1))
           state = slot_state(slot)
-          next if state.pid
-
-          contents = File.read(File.join(@directory, name))
-          state.pid = Integer(contents.strip)
+          pid = parse_pid(File.read(File.join(@directory, name)))
+          note_new_process(state, pid) if pid
         end
       end
     rescue Errno::ENOENT
       nil
+    end
+
+    def parse_pid(contents)
+      text = contents.to_s.strip
+      return if text.empty?
+
+      Integer(text)
+    rescue ArgumentError
+      nil
+    end
+
+    # --test-file-limit runs another RSpec process in the same slot. The new
+    # pid has to clear the previous batch's closed flag or its crash is ignored.
+    def note_new_process(state, pid)
+      if state.pid && state.pid != pid
+        state.closed = false
+        state.saw_close = false
+        state.saw_message = false
+        state.errors_outside = 0
+        state.exit_status = nil
+        state.misses = 0
+      end
+      state.pid = pid
     end
 
     def slot_state(slot)
@@ -252,7 +273,8 @@ module ParallelRspecProgress
       event["slot"] = slot
       case event["type"]
       when "hello"
-        state.pid ||= Integer(event["pid"]) if event["pid"]
+        pid = parse_pid(event["pid"].to_s)
+        note_new_process(state, pid) if pid
       when "exit"
         state.exit_status = event["status"]
         close_slot(state, exit_status: event["status"])
